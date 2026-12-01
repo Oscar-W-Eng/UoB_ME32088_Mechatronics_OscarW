@@ -5,6 +5,8 @@ This folder contains MATLAB/Simulink models for simulation and control systems.
 ## Files
 
 - **HW_Stepper_Motor.slx** - Simulink model for stepper motor simulation and control
+- **sw_MotorModel_template_complete.slx** - Simulink Simscape model for the DC motor modelling and control tutorial
+- **DCMotor_Nathan_2026.slx** - Model developed by Nathan during his modelling session. Some parameters might be missing.
 
 ## About Simulink
 
