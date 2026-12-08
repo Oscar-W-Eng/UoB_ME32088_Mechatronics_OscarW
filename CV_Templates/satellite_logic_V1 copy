@@ -1,6 +1,6 @@
 """
-Static-camera tracker for an ArUco marker and two coloured target markers.
-The green marker gives the target centre; the red marker gives its heading.
+Static-camera tracker for an ArUco marker and three coloured target markers.
+The green marker gives the centre; red-front and blue-rear markers give heading.
 """
 
 # ==============================================================================
@@ -23,24 +23,17 @@ FRAME_WIDTH = 1920          # Matches Calibration1.npz resolution
 FRAME_HEIGHT = 1080
 
 MARKER_SIZE_MM = 100       # Physical side length of the printed ArUco marker (mm)
-CENTRE_HSV_LOWER = np.array([35, 70, 50])
-CENTRE_HSV_UPPER = np.array([85, 255, 255])
-HEADING_RED_HSV_LOWER_1 = np.array([0, 80, 40])
+CENTRE_HSV_LOWER = np.array([30, 50, 30])
+CENTRE_HSV_UPPER = np.array([90, 255, 255])
+HEADING_RED_HSV_LOWER_1 = np.array([0, 120, 30])
 HEADING_RED_HSV_UPPER_1 = np.array([10, 255, 255])
-HEADING_RED_HSV_LOWER_2 = np.array([170, 80, 40])
+HEADING_RED_HSV_LOWER_2 = np.array([170, 120, 30])
 HEADING_RED_HSV_UPPER_2 = np.array([179, 255, 255])
-TARGET_MARKER_MIN_AREA_PX = 300.0
-TARGET_MARKER_MIN_CIRCULARITY = 0.60
+HEADING_BLUE_HSV_LOWER = np.array([90, 100, 30])
+HEADING_BLUE_HSV_UPPER = np.array([135, 255, 255])
+TARGET_MARKER_MIN_AREA_PX = 300
 TARGET_MARKER_MIN_SEPARATION_PX = 5.0
-TARGET_MARKER_MIN_SATURATION = 70
-TARGET_MARKER_MIN_VALUE = 40
-TARGET_MASK_KERNEL_SIZE = 9
-CENTRE_MARKER_MIN_AREA_PX = 300.0
-CENTRE_MARKER_MIN_CIRCULARITY = 0.60
-CENTRE_MARKER_MIN_SATURATION = 70
-CENTRE_MASK_OPEN_KERNEL_SIZE = 5
-CENTRE_MASK_CLOSE_KERNEL_SIZE = 5
-TARGET_PLANE_OFFSET_MM = 50.0  # Assumes both planes are parallel to the camera image plane
+MASK_CLOSE_KERNEL_SIZE = 5
 CALIB_FILE = 'Calibration1.npz'
 
 # Simulink UDP connection settings
@@ -79,8 +72,10 @@ dist_coef = camera_calibration['dist_coef']
 aruco_dict = aruco.getPredefinedDictionary(aruco.DICT_4X4_50)
 parameters = aruco.DetectorParameters()
 detector = aruco.ArucoDetector(aruco_dict, parameters)
-contrast_enhancer = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8))
-
+mask_kernel = np.ones(
+    (MASK_CLOSE_KERNEL_SIZE, MASK_CLOSE_KERNEL_SIZE),
+    np.uint8,
+)
 half = MARKER_SIZE_MM / 2.0
 marker_points = np.array([
     [-half,  half, 0],
@@ -90,37 +85,22 @@ marker_points = np.array([
 ], dtype=np.float32)
 
 
-def largest_circular_marker(
-    contours,
-    min_area=TARGET_MARKER_MIN_AREA_PX,
-    min_circularity=TARGET_MARKER_MIN_CIRCULARITY,
-):
-    best_area = 0.0
-    best_center = None
-    best_contour = None
+def largest_colour_blob(mask):
+    count, _, stats, centroids = cv2.connectedComponentsWithStats(
+        mask,
+        connectivity=8,
+    )
+    if count <= 1:
+        return None
 
-    for contour in contours:
-        area = cv2.contourArea(contour)
-        perimeter = cv2.arcLength(contour, True)
-        if area < min_area or perimeter <= 0:
-            continue
+    largest_index = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    if stats[largest_index, cv2.CC_STAT_AREA] < TARGET_MARKER_MIN_AREA_PX:
+        return None
 
-        circularity = 4.0 * np.pi * area / (perimeter * perimeter)
-        if circularity < min_circularity or area <= best_area:
-            continue
-
-        moments = cv2.moments(contour)
-        if moments["m00"] <= 0:
-            continue
-
-        best_area = area
-        best_center = (
-            moments["m10"] / moments["m00"],
-            moments["m01"] / moments["m00"],
-        )
-        best_contour = contour
-
-    return best_center, best_contour
+    return (
+        tuple(centroids[largest_index]),
+        int(stats[largest_index, cv2.CC_STAT_AREA]),
+    )
 
 
 # ==============================================================================
@@ -151,56 +131,40 @@ while True:
     # 3. Search the image for ALL ArUco markers
     corners, ids, _ = detector.detectMarkers(gray)
 
-    # 4. Detect the green centre marker and red heading marker.
+    # 4. Detect the green centre and red-front / blue-rear markers by colour.
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    hsv[:, :, 2] = contrast_enhancer.apply(hsv[:, :, 2])
-
-    morphology_kernel = np.ones(
-        (TARGET_MASK_KERNEL_SIZE, TARGET_MASK_KERNEL_SIZE),
-        np.uint8,
-    )
-    valid_colour = (
-        (hsv[:, :, 1] >= TARGET_MARKER_MIN_SATURATION)
-        & (hsv[:, :, 2] >= TARGET_MARKER_MIN_VALUE)
-    ).astype(np.uint8) * 255
 
     centre_mask = cv2.inRange(hsv, CENTRE_HSV_LOWER, CENTRE_HSV_UPPER)
-    centre_colour_valid = (
-        (hsv[:, :, 1] >= CENTRE_MARKER_MIN_SATURATION)
-        & (hsv[:, :, 2] >= TARGET_MARKER_MIN_VALUE)
-    ).astype(np.uint8) * 255
-    centre_mask = cv2.bitwise_and(centre_mask, centre_colour_valid)
-    centre_mask = cv2.morphologyEx(
-        centre_mask,
-        cv2.MORPH_OPEN,
-        np.ones((CENTRE_MASK_OPEN_KERNEL_SIZE, CENTRE_MASK_OPEN_KERNEL_SIZE), np.uint8),
-    )
-    centre_mask = cv2.morphologyEx(
-        centre_mask,
-        cv2.MORPH_CLOSE,
-        np.ones((CENTRE_MASK_CLOSE_KERNEL_SIZE, CENTRE_MASK_CLOSE_KERNEL_SIZE), np.uint8),
-    )
-
     red_mask = cv2.bitwise_or(
         cv2.inRange(hsv, HEADING_RED_HSV_LOWER_1, HEADING_RED_HSV_UPPER_1),
         cv2.inRange(hsv, HEADING_RED_HSV_LOWER_2, HEADING_RED_HSV_UPPER_2),
     )
-    red_mask = cv2.bitwise_and(red_mask, valid_colour)
-    red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, morphology_kernel)
-    red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, morphology_kernel)
+    blue_mask = cv2.inRange(hsv, HEADING_BLUE_HSV_LOWER, HEADING_BLUE_HSV_UPPER)
+    centre_mask = cv2.morphologyEx(
+        centre_mask, cv2.MORPH_CLOSE, mask_kernel
+    )
+    red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, mask_kernel)
+    blue_mask = cv2.morphologyEx(blue_mask, cv2.MORPH_CLOSE, mask_kernel)
 
-    centre_contours, _ = cv2.findContours(
-        centre_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-    )
-    heading_contours, _ = cv2.findContours(
-        red_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-    )
-    centre_marker_px, centre_contour = largest_circular_marker(
-        centre_contours,
-        min_area=CENTRE_MARKER_MIN_AREA_PX,
-        min_circularity=CENTRE_MARKER_MIN_CIRCULARITY,
-    )
-    heading_marker_px, heading_contour = largest_circular_marker(heading_contours)
+    centre_blob = largest_colour_blob(centre_mask)
+    red_blob = largest_colour_blob(red_mask)
+    blue_blob = largest_colour_blob(blue_mask)
+    centre_marker_px = None if centre_blob is None else centre_blob[0]
+    red_marker_px = None if red_blob is None else red_blob[0]
+    blue_marker_px = None if blue_blob is None else blue_blob[0]
+
+    heading_marker_px = None
+    heading_marker_source = None
+    heading_direction_offset_deg = 0.0
+    if red_blob is not None and (
+        blue_blob is None or red_blob[1] >= blue_blob[1]
+    ):
+        heading_marker_px = red_marker_px
+        heading_marker_source = "red front"
+    elif blue_blob is not None:
+        heading_marker_px = blue_marker_px
+        heading_marker_source = "blue rear"
+        heading_direction_offset_deg = 180.0
 
     # Coordinates are camera-frame millimetres: +X right, +Y down, +Z away.
     aruco_detected = 0.0
@@ -251,11 +215,8 @@ while True:
                         corners[i].reshape(-1, 2), axis=0
                     ).astype(int)
 
-    # 6. Compute centre position and heading when both coloured markers are visible.
-    target_plane_z_mm = (
-        None if aruco_plane_z_mm is None
-        else aruco_plane_z_mm - TARGET_PLANE_OFFSET_MM
-    )
+    # 6. Compute position and heading from the centre and either direction marker.
+    target_plane_z_mm = aruco_plane_z_mm
     if (
         centre_marker_px is not None
         and heading_marker_px is not None
@@ -277,7 +238,10 @@ while True:
         heading_dx = float(heading_normalized[0] - centre_normalized[0])
         heading_dy = float(heading_normalized[1] - centre_normalized[1])
         heading_angle_deg = float(
-            np.degrees(np.arctan2(heading_dy, heading_dx)) % 360.0
+            (
+                np.degrees(np.arctan2(heading_dy, heading_dx))
+                + heading_direction_offset_deg
+            ) % 360.0
         )
         heading_detected = 1.0
 
@@ -287,15 +251,18 @@ while True:
         if centre_marker_px is not None:
             centre_px = tuple(int(round(value)) for value in centre_marker_px)
             cv2.circle(frame, centre_px, 8, (0, 255, 0), -1)
-        if heading_marker_px is not None:
-            heading_px = tuple(int(round(value)) for value in heading_marker_px)
-            cv2.circle(frame, heading_px, 8, (0, 0, 255), -1)
+        if red_marker_px is not None:
+            red_px = tuple(int(round(value)) for value in red_marker_px)
+            cv2.circle(frame, red_px, 8, (0, 0, 255), -1)
+        if blue_marker_px is not None:
+            blue_px = tuple(int(round(value)) for value in blue_marker_px)
+            cv2.circle(frame, blue_px, 8, (255, 0, 0), -1)
         if centre_marker_px is not None and heading_marker_px is not None:
             centre_px = tuple(int(round(value)) for value in centre_marker_px)
             heading_px = tuple(int(round(value)) for value in heading_marker_px)
             cv2.line(frame, centre_px, heading_px, (255, 255, 0), 2)
 
-    # 7. Send 9 doubles: ArUco flag, ID, XYZ; marker-pair flag, centre XY, heading degrees.
+    # 7. Send 9 doubles: ArUco flag, ID, XYZ; target flag, centre XY, heading degrees.
     packet = struct.pack(
         '9d',
         aruco_detected, aruco_id, aruco_x_mm, aruco_y_mm, aruco_z_mm,
@@ -312,16 +279,17 @@ while True:
         )
         target_status = (
             f"({target_x_mm:.1f}, {target_y_mm:.1f}) mm "
-            f"{heading_angle_deg:.1f} deg"
+            f"{heading_angle_deg:.1f} deg via {heading_marker_source}"
             if heading_detected else "markers or plane depth unavailable"
         )
         status_text = (
-            f"ArUco {aruco_status} | Green centre / red heading {target_status}"
+            f"ArUco {aruco_status} | Green centre / red front or blue rear {target_status}"
         )
         cv2.putText(frame, status_text, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
         cv2.imshow('Camera Target Tracking', frame)
         cv2.imshow('Centre Colour Mask', centre_mask)
-        cv2.imshow('Heading Colour Mask', red_mask)
+        cv2.imshow('Red Front Mask', red_mask)
+        cv2.imshow('Blue Rear Mask', blue_mask)
 
         if cv2.waitKey(1) & 0xFF == ord('q'):
             break
