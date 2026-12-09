@@ -2,16 +2,16 @@
 
 import numpy as np
 
-CENTRE_HSV_LOWER = np.array([78, 100, 23], dtype=np.uint8)
-CENTRE_HSV_UPPER = np.array([93, 223, 78], dtype=np.uint8)
+CENTRE_HSV_LOWER = np.array([80, 100, 166], dtype=np.uint8)
+CENTRE_HSV_UPPER = np.array([88, 164, 255], dtype=np.uint8)
 
 HEADING_RED_HSV_RANGES = (
-    (np.array([0, 113, 68], dtype=np.uint8), np.array([7, 231, 128], dtype=np.uint8)),
-    (np.array([178, 113, 68], dtype=np.uint8), np.array([179, 231, 128], dtype=np.uint8)),
+    (np.array([0, 100, 80], dtype=np.uint8), np.array([12, 158, 255], dtype=np.uint8)),
+    (np.array([174, 100, 80], dtype=np.uint8), np.array([179, 158, 255], dtype=np.uint8)),
 )
 
-HEADING_BLUE_HSV_LOWER = np.array([102, 100, 26], dtype=np.uint8)
-HEADING_BLUE_HSV_UPPER = np.array([114, 186, 104], dtype=np.uint8)
+HEADING_BLUE_HSV_LOWER = np.array([98, 100, 110], dtype=np.uint8)
+HEADING_BLUE_HSV_UPPER = np.array([112, 255, 255], dtype=np.uint8)
 MIN_TARGET_SATURATION = 100
 TARGET_MARKER_MIN_AREA_PX = 1000
 TARGET_MARKER_MIN_SEPARATION_PX = 5.0

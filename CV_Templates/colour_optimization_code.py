@@ -16,9 +16,9 @@ CALIBRATION_WIDTH = 1920
 CALIBRATION_HEIGHT = 1080
 WARMUP_SECONDS = 3.0
 ITERATION_DELAY_SECONDS = 0.2
-MAX_ITERATIONS = 10
-AREA_TOLERANCE_PERCENT = 10.0
-# About 2 mm per axis at the calibrated 380 mm target-plane distance.
+MAX_ITERATIONS = 30
+AREA_TOLERANCE_PERCENT = 3.0
+# About 2 mm per axis at the calibrated 2000 mm target-plane distance.
 CENTROID_TOLERANCE_PIXELS = 11.0
 
 CALIBRATION_FILE = Path(__file__).with_name("Calibration1.npz")
@@ -28,19 +28,21 @@ SATELLITE_CONFIG_FILE = Path(__file__).with_name("optimized_hsv_config.py")
 
 # Fill in these fixed measurements once. Offsets are relative to the optical
 # axis (+X right, +Y down); physical areas are in mm^2.
-CAMERA_TO_TARGET_DISTANCE_MM = 380
+CAMERA_TO_TARGET_DISTANCE_MM = 2000
 TARGETS_MM = {
     "green": {"x_mm": 0, "y_mm": 0, "area_mm2": 962},
-    "red": {"x_mm": 60, "y_mm": 0, "area_mm2": 962},
-    "blue": {"x_mm": -60, "y_mm": 0, "area_mm2": 962},
+    "red": {"x_mm": -60, "y_mm": 0, "area_mm2": 962},
+    "blue": {"x_mm": 60, "y_mm": 0, "area_mm2": 962},
 }
 
-# Initial ranges; optimized ranges are saved automatically in the Desktop folder.
-# Delete optimized_hsv_ranges.json there to reset to these initial values.
+# Latest optimized ranges; the Desktop JSON is loaded when it exists.
 HSV_RANGES = {
-    'green': [([80, 113, 50], [95, 225, 124])],
-    'red': [([0, 105, 102], [6, 201, 175]), ([175, 105, 102], [179, 201, 175])],
-    'blue': [([102, 104, 46], [114, 219, 130])],
+   "green": [([80, 100, 168], [91, 171, 255])],
+    "red": [
+        ([0, 100, 80], [12, 158, 255]),
+        ([174, 100, 80], [179, 158, 255]),
+    ],
+    "blue": [([100, 100, 112], [112, 255, 255])],
 }
 
 HUE_SEED_RANGES = {
@@ -506,29 +508,27 @@ def analyze_frame(frame, ranges, expected, z_mm, camera_matrix, distortion):
 
 
 def print_ranges(ranges_by_colour):
-    print("\nFinal HSV ranges:")
+    print("\nFinal HSV_RANGES block (copy and paste over HSV_RANGES):")
+    print("HSV_RANGES = {")
     for colour in TARGET_NAMES:
         formatted = [
-            "lower={}, upper={}".format(lower, upper)
+            "({}, {})".format(
+                [int(value) for value in lower],
+                [int(value) for value in upper],
+            )
             for lower, upper in ranges_by_colour[colour]
         ]
-        print("  {}: {}".format(colour.capitalize(), "; ".join(formatted)))
-    print("Updated satellite config: {}".format(SATELLITE_CONFIG_FILE))
-    print("Import in satellite_logic:")
-    print("from optimized_hsv_config import (")
-    for name in (
-        "CENTRE_HSV_LOWER",
-        "CENTRE_HSV_UPPER",
-        "HEADING_RED_HSV_RANGES",
-        "HEADING_BLUE_HSV_LOWER",
-        "HEADING_BLUE_HSV_UPPER",
-        "MIN_TARGET_SATURATION",
-        "TARGET_MARKER_MIN_AREA_PX",
-        "TARGET_MARKER_MIN_SEPARATION_PX",
-        "MASK_CLOSE_KERNEL_SIZE",
-    ):
-        print("    {},".format(name))
-    print(")")
+        if len(formatted) == 1:
+            print('    "{}": [{}],'.format(colour, formatted[0]))
+        else:
+            print('    "{}": ['.format(colour))
+            for item in formatted:
+                print("        {},".format(item))
+            print("    ],")
+    print("}")
+    print("Satellite tracker config also updated: {}".format(
+        SATELLITE_CONFIG_FILE
+    ))
 
 
 def draw_final_capture(frame, expected, measurements):
@@ -560,14 +560,36 @@ def draw_final_capture(frame, expected, measurements):
     return annotated
 
 
-def all_targets_converged(measurements):
-    return all(
-        measurements[colour] is not None
-        and measurements[colour]["area_error_percent"] <= AREA_TOLERANCE_PERCENT
-        and measurements[colour]["centroid_error_pixels"]
-        <= CENTROID_TOLERANCE_PIXELS
-        for colour in TARGET_NAMES
+def target_converged(measurement):
+    return (
+        measurement is not None
+        and measurement["area_error_percent"] <= AREA_TOLERANCE_PERCENT
+        and measurement["centroid_error_pixels"] <= CENTROID_TOLERANCE_PIXELS
     )
+
+
+def lock_converged_colours(measurements, locked_colours):
+    newly_locked = []
+    for colour in TARGET_NAMES:
+        if (
+            colour not in locked_colours
+            and target_converged(measurements[colour])
+        ):
+            locked_colours.add(colour)
+            newly_locked.append(colour)
+    return newly_locked
+
+
+def apply_active_proposals(current_ranges, proposals, locked_colours):
+    ranges_changed = False
+    for colour in TARGET_NAMES:
+        if colour in locked_colours:
+            continue
+        proposal = proposals[colour]
+        if proposal is not None and proposal != current_ranges[colour]:
+            current_ranges[colour] = proposal
+            ranges_changed = True
+    return ranges_changed
 
 
 def report_iteration(iteration, measurements):
@@ -610,6 +632,7 @@ def main():
     distortion = None
     capture_size = None
     stop_reason = "maximum capture count reached"
+    locked_colours = set()
 
     try:
         for iteration in range(1, MAX_ITERATIONS + 1):
@@ -658,12 +681,13 @@ def main():
                     colour: mask.copy() for colour, mask in masks_before.items()
                 }
 
-            ranges_changed = False
-            for colour in TARGET_NAMES:
-                proposal = proposals[colour]
-                if proposal is not None and proposal != current_ranges[colour]:
-                    current_ranges[colour] = proposal
-                    ranges_changed = True
+            newly_locked = lock_converged_colours(
+                measurements_before, locked_colours
+            )
+
+            ranges_changed = apply_active_proposals(
+                current_ranges, proposals, locked_colours
+            )
 
             if ranges_changed:
                 masks, _, measurements = analyze_frame(
@@ -674,16 +698,23 @@ def main():
                 masks = masks_before
                 measurements = measurements_before
 
+            newly_locked.extend(
+                lock_converged_colours(measurements, locked_colours)
+            )
+
             end_masks = {colour: mask.copy() for colour, mask in masks.items()}
             end_frame = frame.copy()
             end_measurements = measurements
             report_iteration(iteration, measurements)
+            for colour in newly_locked:
+                print(
+                    "  {} met both tolerances; HSV ranges locked.".format(
+                        colour.capitalize()
+                    )
+                )
 
-            if all_targets_converged(measurements):
+            if len(locked_colours) == len(TARGET_NAMES):
                 stop_reason = "all colours are within the requested tolerances"
-                break
-            if not ranges_changed:
-                stop_reason = "no further HSV update could be derived"
                 break
     finally:
         camera.release()
