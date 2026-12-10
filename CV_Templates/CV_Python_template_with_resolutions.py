@@ -46,13 +46,13 @@ if not cap.isOpened():
 logging.info("Camera 0 opened")
 
 # Probe before forcing other settings
-logging.info("Probing common camera resolutions")
-supported = probe_resolutions(cap)
-logging.info("Supported resolutions (exact matches): %s", supported)
+# logging.info("Probing common camera resolutions")
+# supported = probe_resolutions(cap)
+# logging.info("Supported resolutions (exact matches): %s", supported)
 
-# Set the width and height of the camera to 1920x1080
-cap.set(3,1920)
-cap.set(4,1080)
+# Set the width and height of the camera
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 logging.info(
     "Camera resolution: %dx%d",
     int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
@@ -61,11 +61,15 @@ logging.info(
 
 #Create two opencv named windows
 cv2.namedWindow("frame-image", cv2.WINDOW_AUTOSIZE)
-cv2.namedWindow("gray-image", cv2.WINDOW_AUTOSIZE)
+cv2.namedWindow("y_channel-image", cv2.WINDOW_AUTOSIZE)
+cv2.namedWindow("u_channel-image", cv2.WINDOW_AUTOSIZE)
+cv2.namedWindow("v_channel-image", cv2.WINDOW_AUTOSIZE)
+
+cv2.namedWindow("thressholded-v-channel-image", cv2.WINDOW_AUTOSIZE)
 
 #Position the windows next to each other
 cv2.moveWindow("frame-image",0,100)
-cv2.moveWindow("gray-image",640,100)
+cv2.moveWindow("y_channel-image",640,100)
 
 # Execute this continuously
 last_fps_log = time.perf_counter()
@@ -80,14 +84,23 @@ while(True):
         logging.error("Could not read a frame from camera 0")
         break
     
-    # Convert the image from the camera to Gray scale
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    
+    # Convert the image to YUV and split it into its individual channels
+    yuv = cv2.cvtColor(frame, cv2.COLOR_BGR2YUV)
+    y_channel, u_channel, v_channel = cv2.split(yuv)
+
     # Display the original frame in a window
     cv2.imshow('frame-image',frame)
 
+    cv2.imshow('y_channel-image',y_channel)
+    cv2.imshow('u_channel-image',u_channel)
+    cv2.imshow('v_channel-image',v_channel)
+
+    threshold_value = 180
+    _, thresholded_v_channel = cv2.threshold(v_channel, threshold_value, 255, cv2.THRESH_BINARY)
+    cv2.imshow('thressholded-v-channel-image', thresholded_v_channel)
+
     # Display the grey image in another window
-    cv2.imshow('gray-image',gray)
+    # cv2.imshow('gray-image',gray)
     
     # Stop the performance counter
     end = time.perf_counter()
