@@ -18,6 +18,7 @@ WARMUP_SECONDS = 3.0
 ITERATION_DELAY_SECONDS = 0.2
 MAX_ITERATIONS = 30
 AREA_TOLERANCE_PERCENT = 3.0
+RANGE_UPDATE_FRACTION = 0.25
 # About 2 mm per axis at the calibrated 2000 mm target-plane distance.
 CENTROID_TOLERANCE_PIXELS = 11.0
 
@@ -26,28 +27,28 @@ OUTPUT_DIRECTORY = Path.home() / "Desktop" / "colour_optimization"
 HSV_RANGES_FILE = OUTPUT_DIRECTORY / "optimized_hsv_ranges.json"
 SATELLITE_CONFIG_FILE = Path(__file__).with_name("optimized_hsv_config.py")
 
-# Fill in these fixed measurements once. Offsets are relative to the optical
-# axis (+X right, +Y down); physical areas are in mm^2.
+# Offsets are relative to the optical axis (+X right, +Y down); target sizes
+# are circular diameters in millimetres.
 CAMERA_TO_TARGET_DISTANCE_MM = 2000
 TARGETS_MM = {
-    "green": {"x_mm": 0, "y_mm": 0, "area_mm2": 962},
-    "red": {"x_mm": -60, "y_mm": 0, "area_mm2": 962},
-    "blue": {"x_mm": 60, "y_mm": 0, "area_mm2": 962},
+    "green": {"x_mm": 0, "y_mm": 0, "diameter_mm": 40},
+    "red": {"x_mm": -60, "y_mm": 0, "diameter_mm": 40},
+    "blue": {"x_mm": 60, "y_mm": 0, "diameter_mm": 40},
 }
 
-# Latest optimized ranges; the Desktop JSON is loaded when it exists.
+# Manually input starting ranges. Each new run starts from this block.
 HSV_RANGES = {
-   "green": [([80, 100, 168], [91, 171, 255])],
+    "green": [([86, 100, 237], [95, 132, 255])],
     "red": [
         ([0, 100, 80], [12, 158, 255]),
         ([174, 100, 80], [179, 158, 255]),
     ],
-    "blue": [([100, 100, 112], [112, 255, 255])],
+    "blue": [([98, 100, 107], [111, 219, 255])],
 }
 
 HUE_SEED_RANGES = {
-    "green": [(78, 95)],
-    "red": [(0, 10), (170, 179)],
+    "green": [(63, 110)],
+    "red": [(0, 25), (155, 179)],
     "blue": [(98, 122)],
 }
 
@@ -55,6 +56,9 @@ TARGET_NAMES = ("green", "red", "blue")
 DISPLAY_RESULT = True
 MIN_TARGET_SATURATION = 100
 TARGET_COMPONENT_MIN_AREA_FRACTION = 0.10
+HUE_SEED_AREA_TARGET_FRACTION = 0.50
+HUE_SEED_EXPANSION_STEP = 3
+MAX_HUE_SEED_EXPANSION = 15
 SATELLITE_MIN_MARKER_AREA_PX = 1000
 SATELLITE_MIN_MARKER_SEPARATION_PX = 5.0
 SATELLITE_MASK_CLOSE_KERNEL_SIZE = 5
@@ -98,26 +102,25 @@ def project_point(x_mm, y_mm, z_mm, camera_matrix, distortion):
     return image_point.reshape(2)
 
 
-def projected_area_px(area_mm2, x_mm, y_mm, z_mm, camera_matrix, distortion):
-    side_mm = np.sqrt(area_mm2)
-    half_side = side_mm / 2.0
-    corners = np.array(
-        [[
-            [x_mm - half_side, y_mm - half_side, z_mm],
-            [x_mm + half_side, y_mm - half_side, z_mm],
-            [x_mm + half_side, y_mm + half_side, z_mm],
-            [x_mm - half_side, y_mm + half_side, z_mm],
-        ]],
-        dtype=np.float64,
-    )
-    image_corners, _ = cv2.projectPoints(
-        corners,
+def projected_area_px(diameter_mm, x_mm, y_mm, z_mm, camera_matrix, distortion):
+    angles = np.linspace(0.0, 2.0 * np.pi, 360, endpoint=False)
+    radius_mm = diameter_mm / 2.0
+    circle_points = np.stack(
+        (
+            x_mm + radius_mm * np.cos(angles),
+            y_mm + radius_mm * np.sin(angles),
+            np.full_like(angles, z_mm),
+        ),
+        axis=1,
+    ).reshape(1, -1, 3)
+    image_points, _ = cv2.projectPoints(
+        circle_points,
         np.zeros((3, 1), dtype=np.float64),
         np.zeros((3, 1), dtype=np.float64),
         camera_matrix,
         distortion,
     )
-    points = image_corners.reshape(-1, 2)
+    points = image_points.reshape(-1, 2)
     return abs(
         np.dot(points[:, 0], np.roll(points[:, 1], 1))
         - np.dot(points[:, 1], np.roll(points[:, 0], 1))
@@ -143,19 +146,31 @@ def target_mask(hsv, ranges):
     return combined
 
 
-def hue_seed_mask(hsv, colour):
+def expanded_hue_seed_ranges(colour, expansion):
+    ranges = []
+    for lower, upper in HUE_SEED_RANGES[colour]:
+        ranges.append((
+            max(0, lower - expansion),
+            min(179, upper + expansion),
+        ))
+    return ranges
+
+
+def hue_seed_mask(hsv, colour, expansion=0):
     hue = hsv[:, :, 0]
     saturation = hsv[:, :, 1]
     value = hsv[:, :, 2]
     seed = np.zeros(hue.shape, dtype=np.uint8)
-    for lower, upper in HUE_SEED_RANGES[colour]:
+    for lower, upper in expanded_hue_seed_ranges(colour, expansion):
         part = cv2.inRange(hue, lower, upper)
         seed = cv2.bitwise_or(seed, part)
     seed[(saturation < MIN_TARGET_SATURATION) | (value < 35)] = 0
     return seed
 
 
-def component_near(mask, expected_pixel, search_radius, min_area):
+def component_near(
+    mask, expected_pixel, search_radius, min_area, competing_target_pixels=()
+):
     count, labels, stats, centroids = cv2.connectedComponentsWithStats(
         mask, connectivity=8
     )
@@ -166,12 +181,18 @@ def component_near(mask, expected_pixel, search_radius, min_area):
             continue
         centroid = centroids[label]
         distance = float(np.linalg.norm(centroid - expected_pixel))
-        if distance <= search_radius:
-            candidates.append((distance, -area, label, centroid, area))
+        if distance > search_radius:
+            continue
+        if any(
+            np.linalg.norm(centroid - other_pixel) <= distance
+            for other_pixel in competing_target_pixels
+        ):
+            continue
+        candidates.append((distance, -area, label, centroid, area))
     if not candidates:
         return None
     _, _, label, centroid, area = min(
-        candidates, key=lambda candidate: (candidate[1], candidate[0])
+        candidates, key=lambda candidate: (candidate[0], candidate[1])
     )
     return labels, label, centroid, area
 
@@ -255,7 +276,7 @@ def validate_target_configuration():
         if colour not in TARGETS_MM:
             raise ValueError("Missing {} target measurements in TARGETS_MM.".format(colour))
         target = TARGETS_MM[colour]
-        for field in ("x_mm", "y_mm", "area_mm2"):
+        for field in ("x_mm", "y_mm", "diameter_mm"):
             value = target.get(field)
             if value is None or not np.isfinite(value):
                 raise ValueError(
@@ -263,9 +284,9 @@ def validate_target_configuration():
                         colour, field
                     )
                 )
-        if target["area_mm2"] <= 0:
+        if target["diameter_mm"] <= 0:
             raise ValueError(
-                "TARGETS_MM[{!r}]['area_mm2'] must be greater than zero.".format(
+                "TARGETS_MM[{!r}]['diameter_mm'] must be greater than zero.".format(
                     colour
                 )
             )
@@ -311,39 +332,9 @@ def copy_ranges(ranges):
 
 
 def load_hsv_ranges():
-    if not HSV_RANGES_FILE.is_file():
-        return copy_ranges(HSV_RANGES)
-
-    with HSV_RANGES_FILE.open("r", encoding="utf-8") as file:
-        saved_ranges = json.load(file)
-    loaded = {}
-    for colour in TARGET_NAMES:
-        if colour not in saved_ranges or not saved_ranges[colour]:
-            raise ValueError(
-                "Saved HSV ranges are missing a valid {!r} entry in {}.".format(
-                    colour, HSV_RANGES_FILE
-                )
-            )
-        colour_ranges = []
-        for item in saved_ranges[colour]:
-            lower = item["lower"]
-            upper = item["upper"]
-            values = lower + upper
-            if (
-                len(lower) != 3
-                or len(upper) != 3
-                or any(not isinstance(value, int) for value in values)
-                or any(value < 0 or value > 255 for value in values)
-                or any(low > high for low, high in zip(lower, upper))
-            ):
-                raise ValueError(
-                    "Invalid saved HSV range for {!r} in {}.".format(
-                        colour, HSV_RANGES_FILE
-                    )
-                )
-            colour_ranges.append((lower, upper))
-        loaded[colour] = colour_ranges
-    return loaded
+    # Optimization always starts from the manually edited HSV_RANGES block.
+    # The Desktop JSON is a saved result only and does not seed a new run.
+    return copy_ranges(HSV_RANGES)
 
 
 def save_hsv_ranges(ranges):
@@ -400,7 +391,9 @@ def save_satellite_config(ranges):
     SATELLITE_CONFIG_FILE.write_text("\n".join(lines), encoding="utf-8")
 
 
-def analyze_frame(frame, ranges, expected, z_mm, camera_matrix, distortion):
+def analyze_frame(
+    frame, ranges, expected, z_mm, camera_matrix, distortion, seed_expansions
+):
     height, width = frame.shape[:2]
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     masks = {}
@@ -408,7 +401,12 @@ def analyze_frame(frame, ranges, expected, z_mm, camera_matrix, distortion):
     measurements = {}
 
     for colour in TARGET_NAMES:
-        expected_pixel, expected_area_px = expected[colour]
+        expected_pixel, expected_area_px, expected_area_mm2 = expected[colour]
+        competing_target_pixels = [
+            other_expected[0]
+            for other_colour, other_expected in expected.items()
+            if other_colour != colour
+        ]
         search_radius = max(20.0, 2.5 * np.sqrt(expected_area_px))
         half_roi = max(12, int(np.ceil(1.5 * np.sqrt(expected_area_px))))
         x, y = np.rint(expected_pixel).astype(int)
@@ -417,15 +415,36 @@ def analyze_frame(frame, ranges, expected, z_mm, camera_matrix, distortion):
             max(0, y - half_roi):min(height, y + half_roi + 1),
             max(0, x - half_roi):min(width, x + half_roi + 1),
         ] = 255
-        seed_component = component_near(
-            cv2.bitwise_and(hue_seed_mask(hsv, colour), search_roi),
-            expected_pixel,
-            search_radius,
-            max(
-                100,
-                int(expected_area_px * TARGET_COMPONENT_MIN_AREA_FRACTION),
-            ),
+        seed_min_area = max(
+            100,
+            int(expected_area_px * TARGET_COMPONENT_MIN_AREA_FRACTION),
         )
+        seed_target_area = max(
+            seed_min_area,
+            int(expected_area_px * HUE_SEED_AREA_TARGET_FRACTION),
+        )
+        while True:
+            seed_component = component_near(
+                cv2.bitwise_and(
+                    hue_seed_mask(
+                        hsv, colour, seed_expansions[colour]
+                    ),
+                    search_roi,
+                ),
+                expected_pixel,
+                search_radius,
+                seed_min_area,
+                competing_target_pixels,
+            )
+            if (
+                seed_component is not None
+                and seed_component[3] >= seed_target_area
+            ) or seed_expansions[colour] >= MAX_HUE_SEED_EXPANSION:
+                break
+            seed_expansions[colour] = min(
+                MAX_HUE_SEED_EXPANSION,
+                seed_expansions[colour] + HUE_SEED_EXPANSION_STEP,
+            )
         proposals[colour] = recommended_ranges(
             hsv, colour, seed_component, expected_pixel, expected_area_px
         )
@@ -449,16 +468,17 @@ def analyze_frame(frame, ranges, expected, z_mm, camera_matrix, distortion):
         )
         detected = component_near(
             mask,
-            target_center,
+            expected_pixel,
             target_radius,
             max(
                 100,
                 int(expected_area_px * TARGET_COMPONENT_MIN_AREA_FRACTION),
             ),
+            competing_target_pixels,
         )
 
         if detected is None:
-            masks[colour] = mask
+            masks[colour] = np.zeros_like(mask)
             measurements[colour] = None
             continue
 
@@ -494,6 +514,8 @@ def analyze_frame(frame, ranges, expected, z_mm, camera_matrix, distortion):
         measurements[colour] = {
             "centroid": centroid,
             "area_px": area_px,
+            "expected_area_px": expected_area_px,
+            "expected_area_mm2": expected_area_mm2,
             "area_error_percent": abs(area_px / expected_area_px - 1.0) * 100.0,
             "centroid_error_pixels": float(
                 np.linalg.norm(centroid - target_center)
@@ -531,6 +553,17 @@ def print_ranges(ranges_by_colour):
     ))
 
 
+def print_hue_seed_ranges(seed_expansions):
+    print("\nBest HUE_SEED_RANGES block (copy and replace HUE_SEED_RANGES):")
+    print("HUE_SEED_RANGES = {")
+    for colour in TARGET_NAMES:
+        ranges = expanded_hue_seed_ranges(
+            colour, seed_expansions[colour]
+        )
+        print('    "{}": {},'.format(colour, ranges))
+    print("}")
+
+
 def draw_final_capture(frame, expected, measurements):
     annotated = frame.copy()
     colours_bgr = {
@@ -539,7 +572,7 @@ def draw_final_capture(frame, expected, measurements):
         "blue": (255, 0, 0),
     }
     for colour in TARGET_NAMES:
-        expected_pixel, _ = expected[colour]
+        expected_pixel, _, _ = expected[colour]
         expected_xy = tuple(np.rint(expected_pixel).astype(int))
         bgr = colours_bgr[colour]
         cv2.circle(annotated, expected_xy, 12, bgr, 2)
@@ -580,30 +613,66 @@ def lock_converged_colours(measurements, locked_colours):
     return newly_locked
 
 
-def apply_active_proposals(current_ranges, proposals, locked_colours):
+def apply_active_proposals(
+    current_ranges, proposals, locked_colours, update_fraction
+):
     ranges_changed = False
     for colour in TARGET_NAMES:
         if colour in locked_colours:
             continue
         proposal = proposals[colour]
-        if proposal is not None and proposal != current_ranges[colour]:
-            current_ranges[colour] = proposal
+        if proposal is None:
+            continue
+        current = current_ranges[colour]
+        if len(proposal) != len(current):
+            updated = proposal
+        else:
+            updated = []
+            for (lower, upper), (proposed_lower, proposed_upper) in zip(
+                current, proposal
+            ):
+                updated.append((
+                    [
+                        int(round(
+                            old + update_fraction * (new - old)
+                        ))
+                        for old, new in zip(lower, proposed_lower)
+                    ],
+                    [
+                        int(round(
+                            old + update_fraction * (new - old)
+                        ))
+                        for old, new in zip(upper, proposed_upper)
+                    ],
+                ))
+        if updated != current:
+            current_ranges[colour] = updated
             ranges_changed = True
     return ranges_changed
 
 
-def report_iteration(iteration, measurements):
+def report_iteration(iteration, measurements, seed_expansions):
     print("\nCapture {}/{}:".format(iteration, MAX_ITERATIONS))
     for colour in TARGET_NAMES:
+        if seed_expansions[colour]:
+            print(
+                "  {} hue seed widened by {} hue values.".format(
+                    colour.capitalize(), seed_expansions[colour]
+                )
+            )
         measurement = measurements[colour]
         if measurement is None:
             print("  {}: target not detected.".format(colour.capitalize()))
             continue
         print(
-            "  {}: area error {:.1f}% ; centroid error {:.1f} px "
+            "  {}: mask area {:.0f}/{:.0f} px (target {:.1f} mm^2), "
+            "area error {:.1f}% ; centroid error {:.1f} px "
             "({:.2f}, {:.2f}) mm; offset from configured centre "
             "({:+.1f}, {:+.1f}) mm".format(
                 colour.capitalize(),
+                measurement["area_px"],
+                measurement["expected_area_px"],
+                measurement["expected_area_mm2"],
                 measurement["area_error_percent"],
                 measurement["centroid_error_pixels"],
                 measurement["x_mm"],
@@ -614,12 +683,57 @@ def report_iteration(iteration, measurements):
         )
 
 
+def successful_score(measurements):
+    detected = 0
+    converged = 0
+    total_error = 0.0
+    for colour in TARGET_NAMES:
+        measurement = measurements[colour]
+        if measurement is None:
+            continue
+        detected += 1
+        if target_converged(measurement):
+            converged += 1
+        total_error += (
+            measurement["area_error_percent"]
+            + measurement["centroid_error_pixels"]
+        )
+    return converged, detected, total_error
+
+
+def score_rank(measurements):
+    converged, detected, total_error = successful_score(measurements)
+    return converged, detected, -total_error
+
+
+def draw_combined_colour_mask(masks):
+    combined = np.zeros((*masks[TARGET_NAMES[0]].shape, 3), dtype=np.uint8)
+    colours_bgr = {
+        "green": (0, 255, 0),
+        "red": (0, 0, 255),
+        "blue": (255, 0, 0),
+    }
+    for colour in TARGET_NAMES:
+        colour_layer = np.zeros_like(combined)
+        colour_layer[masks[colour] > 0] = colours_bgr[colour]
+        combined = cv2.add(combined, colour_layer)
+    return combined
+
+
 def main():
     z_mm, specs = validate_target_configuration()
+    print("Running calibration script: {}".format(Path(__file__).resolve()))
+    print("Configured circular targets from TARGETS_MM:")
+    for colour in TARGET_NAMES:
+        print(
+            "  {}: {:.1f} mm diameter".format(
+                colour.capitalize(), specs[colour]["diameter_mm"]
+            )
+        )
     OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
     current_ranges = load_hsv_ranges()
     print("Starting HSV ranges loaded from {}.".format(
-        HSV_RANGES_FILE if HSV_RANGES_FILE.is_file() else "script defaults"
+        "the manual HSV_RANGES block"
     ))
 
     camera = open_camera()
@@ -633,6 +747,14 @@ def main():
     capture_size = None
     stop_reason = "maximum capture count reached"
     locked_colours = set()
+    seed_expansions = {colour: 0 for colour in TARGET_NAMES}
+    best_seed_expansions = dict(seed_expansions)
+    best_ranges = copy_ranges(current_ranges)
+    best_masks = None
+    best_frame = None
+    best_measurements = None
+    best_iteration = None
+    best_success = (-1, -1, float("-inf"))
 
     try:
         for iteration in range(1, MAX_ITERATIONS + 1):
@@ -651,8 +773,9 @@ def main():
                         spec["x_mm"], spec["y_mm"], z_mm,
                         camera_matrix, distortion,
                     )
+                    area_mm2 = np.pi * (spec["diameter_mm"] / 2.0) ** 2
                     area_px = projected_area_px(
-                        spec["area_mm2"], spec["x_mm"], spec["y_mm"], z_mm,
+                        spec["diameter_mm"], spec["x_mm"], spec["y_mm"], z_mm,
                         camera_matrix, distortion,
                     )
                     if area_px <= 0:
@@ -669,12 +792,20 @@ def main():
                                 colour, pixel[0], pixel[1]
                             )
                         )
-                    expected[colour] = (pixel, area_px)
+                    expected[colour] = (
+                        pixel, area_px, area_mm2
+                    )
+                    print(
+                        "  {} projected target area: {:.1f} px".format(
+                            colour.capitalize(), area_px
+                        )
+                    )
             elif (width, height) != capture_size:
                 raise RuntimeError("Camera frame size changed during optimization.")
 
             masks_before, proposals, measurements_before = analyze_frame(
-                frame, current_ranges, expected, z_mm, camera_matrix, distortion
+                frame, current_ranges, expected, z_mm, camera_matrix, distortion,
+                seed_expansions,
             )
             if start_masks is None:
                 start_masks = {
@@ -685,15 +816,32 @@ def main():
                 measurements_before, locked_colours
             )
 
+            candidate_ranges = copy_ranges(current_ranges)
             ranges_changed = apply_active_proposals(
-                current_ranges, proposals, locked_colours
+                candidate_ranges,
+                proposals,
+                locked_colours,
+                RANGE_UPDATE_FRACTION,
             )
 
             if ranges_changed:
-                masks, _, measurements = analyze_frame(
-                    frame, current_ranges, expected, z_mm,
-                    camera_matrix, distortion,
+                candidate_masks, _, candidate_measurements = analyze_frame(
+                    frame, candidate_ranges, expected, z_mm,
+                    camera_matrix, distortion, seed_expansions,
                 )
+                if score_rank(candidate_measurements) > score_rank(
+                    measurements_before
+                ):
+                    current_ranges = candidate_ranges
+                    masks = candidate_masks
+                    measurements = candidate_measurements
+                else:
+                    masks = masks_before
+                    measurements = measurements_before
+                    print(
+                        "  HSV proposal rejected; it did not improve "
+                        "this frame's detection score."
+                    )
             else:
                 masks = masks_before
                 measurements = measurements_before
@@ -705,7 +853,22 @@ def main():
             end_masks = {colour: mask.copy() for colour, mask in masks.items()}
             end_frame = frame.copy()
             end_measurements = measurements
-            report_iteration(iteration, measurements)
+            candidate_success = score_rank(measurements)
+            if candidate_success > best_success:
+                best_success = candidate_success
+                best_ranges = copy_ranges(current_ranges)
+                best_masks = {colour: mask.copy() for colour, mask in masks.items()}
+                best_frame = frame.copy()
+                best_measurements = {
+                    colour: (
+                        None if measurements[colour] is None
+                        else dict(measurements[colour])
+                    )
+                    for colour in TARGET_NAMES
+                }
+                best_seed_expansions = dict(seed_expansions)
+                best_iteration = iteration
+            report_iteration(iteration, measurements, seed_expansions)
             for colour in newly_locked:
                 print(
                     "  {} met both tolerances; HSV ranges locked.".format(
@@ -724,13 +887,18 @@ def main():
         raise RuntimeError("Optimization ended without producing a camera capture.")
 
     print("\nOptimization stopped: {}.".format(stop_reason))
-    save_hsv_ranges(current_ranges)
+    print("Most successful capture: {}.".format(
+        "capture {}".format(best_iteration) if best_iteration is not None else "none"
+    ))
+    save_hsv_ranges(best_ranges)
     print("Automatically saved HSV ranges to: {}".format(HSV_RANGES_FILE))
-    save_satellite_config(current_ranges)
-    print_ranges(current_ranges)
+    save_satellite_config(best_ranges)
+    print("Best HSV ranges saved to optimized_hsv_config.py.")
+    print_ranges(best_ranges)
+    print_hue_seed_ranges(best_seed_expansions)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    annotated = draw_final_capture(end_frame, expected, end_measurements)
+    annotated = draw_final_capture(best_frame, expected, best_measurements)
     final_image = OUTPUT_DIRECTORY / "colour_optimization_{}_final.png".format(
         timestamp
     )
@@ -738,10 +906,27 @@ def main():
         raise OSError("Could not save final capture to {}".format(final_image))
     print("Final annotated capture saved to: {}".format(final_image))
 
+    combined_mask = draw_combined_colour_mask(best_masks)
+    print("Combined view detection pixels:")
+    for colour in TARGET_NAMES:
+        print(
+            "  {}: {}".format(
+                colour.capitalize(), cv2.countNonZero(best_masks[colour])
+            )
+        )
+    combined_path = OUTPUT_DIRECTORY / (
+        "colour_optimization_{}_combined_colour_mask.png".format(timestamp)
+    )
+    if not cv2.imwrite(str(combined_path), combined_mask):
+        raise OSError(
+            "Could not save combined colour mask to {}".format(combined_path)
+        )
+    print("Combined colour detection image saved to: {}".format(combined_path))
+
     for colour in TARGET_NAMES:
         for stage, mask in (
             ("start", start_masks[colour]),
-            ("end", end_masks[colour]),
+            ("best", best_masks[colour]),
         ):
             image_path = OUTPUT_DIRECTORY / (
                 "colour_optimization_{}_{}_{}_mask.png".format(
@@ -760,10 +945,13 @@ def main():
 
     if DISPLAY_RESULT:
         for colour in TARGET_NAMES:
-            window_name = "{} final HSV mask".format(colour.capitalize())
+            window_name = "{} best HSV mask".format(colour.capitalize())
             cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
             cv2.resizeWindow(window_name, 960, 540)
-            cv2.imshow(window_name, end_masks[colour])
+            cv2.imshow(window_name, best_masks[colour])
+        cv2.namedWindow("Combined colour detections", cv2.WINDOW_NORMAL)
+        cv2.resizeWindow("Combined colour detections", 960, 540)
+        cv2.imshow("Combined colour detections", combined_mask)
         cv2.namedWindow("Final annotated capture", cv2.WINDOW_NORMAL)
         cv2.resizeWindow("Final annotated capture", 960, 540)
         cv2.imshow("Final annotated capture", annotated)
